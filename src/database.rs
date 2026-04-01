@@ -7,6 +7,8 @@ use std::{ops::DerefMut, str::FromStr};
 //use sqlx::postgres::PgPoolOptions;
 //use sqlx::mysql::MySqlPoolOptions;
 
+const TEST_HBBS_ID: &str = "(:test_hbbs:)";
+
 type Pool = deadpool::managed::Pool<DbPool>;
 
 pub struct DbPool {
@@ -94,6 +96,9 @@ impl Database {
     }
 
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
+        if id != TEST_HBBS_ID {
+            log::info!("数据库开始查询设备ID，设备ID：{}", id);
+        }
         Ok(sqlx::query_as!(
             Peer,
             "select guid, id, uuid, pk, user, status, info from peer where id = ?",
@@ -110,6 +115,9 @@ impl Database {
         pk: &[u8],
         info: &str,
     ) -> ResultType<Vec<u8>> {
+        if id != TEST_HBBS_ID {
+            log::info!("数据库准备新增设备ID记录，设备ID：{}", id);
+        }
         let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
         sqlx::query!(
             "insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?)",
@@ -121,6 +129,9 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        if id != TEST_HBBS_ID {
+            log::info!("数据库新增设备ID记录成功，设备ID：{}", id);
+        }
         Ok(guid)
     }
 
@@ -131,6 +142,9 @@ impl Database {
         pk: &[u8],
         info: &str,
     ) -> ResultType<()> {
+        if id != TEST_HBBS_ID {
+            log::info!("数据库准备更新设备ID记录，设备ID：{}", id);
+        }
         sqlx::query!(
             "update peer set id=?, pk=?, info=? where guid=?",
             id,
@@ -140,6 +154,9 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        if id != TEST_HBBS_ID {
+            log::info!("数据库更新设备ID记录成功，设备ID：{}", id);
+        }
         Ok(())
     }
 }

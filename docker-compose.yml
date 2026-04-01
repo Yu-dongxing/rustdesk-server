@@ -1,36 +1,47 @@
-version: '3'
-
-networks:
-  rustdesk-net:
-    external: false
-
 services:
   hbbs:
-    container_name: hbbs
+    container_name: rustdesk-hbbs
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tfyt58655/rustdesk-server-local:latest
+    # tfyt58655/rustdesk-server-local
+    command: ["hbbs", "-r", "192.168.110.104:21117","-k", "_"]
     ports:
-      - 21115:21115
-      - 21116:21116
-      - 21116:21116/udp
-      - 21118:21118
-    image: rustdesk/rustdesk-server:latest
-    command: hbbs -r rustdesk.example.com:21117
+      - "21115:21115"
+      - "21116:21116"
+      - "21116:21116/udp"
+      - "21118:21118"
     volumes:
       - ./data:/root
-    networks:
-      - rustdesk-net
     depends_on:
       - hbbr
     restart: unless-stopped
 
   hbbr:
-    container_name: hbbr
+    container_name: rustdesk-hbbr
+    image: tfyt58655/rustdesk-server-local:latest
+    # tfyt58655/rustdesk-server-local
+    command: ["hbbr", "-k", "_"]
     ports:
-      - 21117:21117
-      - 21119:21119
-    image: rustdesk/rustdesk-server:latest
-    command: hbbr
+      - "21117:21117"
+      - "21119:21119"
     volumes:
       - ./data:/root
-    networks:
-      - rustdesk-net
+    restart: unless-stopped
+
+  rustdesk-api:
+    container_name: rustdesk-web-api
+    image: rustdesk-api-local:latest
+    ports:
+      - "21114:21114"
+    volumes:
+      - ./api-data:/app/data
+    environment:
+      - TZ=Asia/Shanghai
+      - HOST_HBBS=hbbs:21115
+      - HOST_HBBR=hbbr:21117
+    depends_on:
+      - hbbs
+      - hbbr
     restart: unless-stopped

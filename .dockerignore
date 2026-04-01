@@ -1,0 +1,13 @@
+.git
+.github
+.vscode
+target
+data
+api-data
+db_v2.sqlite3
+test.sqlite3
+docker
+docker-classic
+ui
+README.md
+LICENSE

@@ -10,6 +10,8 @@ use hbb_common::{
 use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
 
+const TEST_HBBS_ID: &str = "(:test_hbbs:)";
+
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
 type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
@@ -99,7 +101,9 @@ impl PeerMap {
         pk: Bytes,
         ip: String,
     ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
+        if id != TEST_HBBS_ID {
+            log::info!("开始写入设备ID信息，设备ID：{}，来源地址：{}", id, addr);
+        }
         let (info_str, guid) = {
             let mut w = peer.write().await;
             w.socket_addr = addr;
@@ -113,29 +117,44 @@ impl PeerMap {
             )
         };
         if guid.is_empty() {
+            if id != TEST_HBBS_ID {
+                log::info!("设备ID不存在历史guid，准备新增记录，设备ID：{}", id);
+            }
             match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
                 Err(err) => {
-                    log::error!("db.insert_peer failed: {}", err);
+                    log::error!("新增设备ID记录失败，设备ID：{}，错误：{}", id, err);
                     return register_pk_response::Result::SERVER_ERROR;
                 }
                 Ok(guid) => {
+                    log::info!("新增设备ID记录成功，设备ID：{}", id);
                     peer.write().await.guid = guid;
                 }
             }
         } else {
+            if id != TEST_HBBS_ID {
+                log::info!("设备ID已有历史guid，准备更新记录，设备ID：{}", id);
+            }
             if let Err(err) = self.db.update_pk(&guid, &id, &pk, &info_str).await {
-                log::error!("db.update_pk failed: {}", err);
+                log::error!("更新设备ID记录失败，设备ID：{}，错误：{}", id, err);
                 return register_pk_response::Result::SERVER_ERROR;
             }
-            log::info!("pk updated instead of insert");
+            if id != TEST_HBBS_ID {
+                log::info!("更新设备ID记录成功，设备ID：{}", id);
+            }
         }
         register_pk_response::Result::OK
     }
 
     #[inline]
     pub(crate) async fn get(&self, id: &str) -> Option<LockPeer> {
+        if id != TEST_HBBS_ID {
+            log::info!("开始按设备ID查询设备，设备ID：{}", id);
+        }
         let p = self.map.read().await.get(id).cloned();
         if p.is_some() {
+            if id != TEST_HBBS_ID {
+                log::info!("按设备ID查询设备成功，命中内存缓存，设备ID：{}", id);
+            }
             return p;
         } else if let Ok(Some(v)) = self.db.get_peer(id).await {
             let peer = Peer {
@@ -149,7 +168,13 @@ impl PeerMap {
             };
             let peer = Arc::new(RwLock::new(peer));
             self.map.write().await.insert(id.to_owned(), peer.clone());
+            if id != TEST_HBBS_ID {
+                log::info!("按设备ID查询设备成功，命中数据库并写入缓存，设备ID：{}", id);
+            }
             return Some(peer);
+        }
+        if id != TEST_HBBS_ID {
+            log::warn!("按设备ID查询设备失败，未找到记录，设备ID：{}", id);
         }
         None
     }
@@ -165,6 +190,9 @@ impl PeerMap {
         }
         let tmp = LockPeer::default();
         w.insert(id.to_owned(), tmp.clone());
+        if id != TEST_HBBS_ID {
+            log::info!("按设备ID创建新的内存占位记录，设备ID：{}", id);
+        }
         tmp
     }
 

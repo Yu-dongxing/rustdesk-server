@@ -60,6 +60,7 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+const TEST_HBBS_ID: &str = "(:test_hbbs:)";
 
 // Store punch hole requests
 use once_cell::sync::Lazy;
@@ -98,6 +99,11 @@ enum LoopFailure {
 }
 
 impl RendezvousServer {
+    #[inline]
+    fn should_log_device_id(id: &str) -> bool {
+        id != TEST_HBBS_ID
+    }
+
     #[tokio::main(flavor = "multi_thread")]
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key);
@@ -326,7 +332,9 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
                     if !rp.id.is_empty() {
-                        log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                        if Self::should_log_device_id(&rp.id) {
+                            log::info!("收到设备注册请求，设备ID：{}，来源地址：{}", &rp.id, &addr);
+                        }
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
@@ -340,89 +348,33 @@ impl RendezvousServer {
                     }
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    if Self::should_log_device_id(&rk.id) {
+                        log::info!(
+                            "收到UDP设备ID更新原始请求参数：id='{}'，uuid长度={}，pk长度={}，uuid是否为空={}，pk是否为空={}，来源地址：{}",
+                            rk.id,
+                            rk.uuid.len(),
+                            rk.pk.len(),
+                            rk.uuid.is_empty(),
+                            rk.pk.is_empty(),
+                            addr
+                        );
+                    }
                     if rk.uuid.is_empty() || rk.pk.is_empty() {
+                        log::warn!("收到设备ID更新请求，但uuid或pk为空，来源地址：{}", addr);
                         return Ok(());
                     }
-                    let id = rk.id;
-                    let ip = addr.ip().to_string();
-                    if id.len() < 6 {
-                        return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                    } else if !self.check_ip_blocker(&ip, &id).await {
-                        return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                    if Self::should_log_device_id(&rk.id) {
+                        log::info!(
+                            "收到UDP设备ID更新请求，目标ID：{}，来源地址：{}",
+                            rk.id,
+                            addr
+                        );
                     }
-                    let peer = self.pm.get_or(&id).await;
-                    let (changed, ip_changed) = {
-                        let peer = peer.read().await;
-                        if peer.uuid.is_empty() {
-                            (true, false)
-                        } else {
-                            if peer.uuid == rk.uuid {
-                                if peer.info.ip != ip && peer.pk != rk.pk {
-                                    log::warn!(
-                                        "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
-                                        id,
-                                        ip,
-                                        rk.pk,
-                                        peer.info.ip,
-                                        peer.pk,
-                                    );
-                                    drop(peer);
-                                    return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                                }
-                            } else {
-                                log::warn!(
-                                    "Peer {} uuid mismatch: {:?} vs {:?}",
-                                    id,
-                                    rk.uuid,
-                                    peer.uuid
-                                );
-                                drop(peer);
-                                return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                            }
-                            let ip_changed = peer.info.ip != ip;
-                            (
-                                peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
-                                ip_changed,
-                            )
-                        }
-                    };
-                    let mut req_pk = peer.read().await.reg_pk;
-                    if req_pk.1.elapsed().as_secs() > 6 {
-                        req_pk.0 = 0;
-                    } else if req_pk.0 > 2 {
-                        return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                    let res = self.handle_register_pk(rk, addr).await;
+                    if res != register_pk_response::Result::OK {
+                        log::warn!("UDP设备ID更新请求处理失败，来源地址：{}，结果：{:?}", addr, res);
                     }
-                    req_pk.0 += 1;
-                    req_pk.1 = Instant::now();
-                    peer.write().await.reg_pk = req_pk;
-                    if ip_changed {
-                        let mut lock = IP_CHANGES.lock().await;
-                        if let Some((tm, ips)) = lock.get_mut(&id) {
-                            if tm.elapsed().as_secs() > IP_CHANGE_DUR {
-                                *tm = Instant::now();
-                                ips.clear();
-                                ips.insert(ip.clone(), 1);
-                            } else if let Some(v) = ips.get_mut(&ip) {
-                                *v += 1;
-                            } else {
-                                ips.insert(ip.clone(), 1);
-                            }
-                        } else {
-                            lock.insert(
-                                id.clone(),
-                                (Instant::now(), HashMap::from([(ip.clone(), 1)])),
-                            );
-                        }
-                    }
-                    if changed {
-                        self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
-                    }
-                    let mut msg_out = RendezvousMessage::new();
-                    msg_out.set_register_pk_response(RegisterPkResponse {
-                        result: register_pk_response::Result::OK.into(),
-                        ..Default::default()
-                    });
-                    socket.send(&msg_out, addr).await?
+                    send_rk_res(socket, addr, res).await?
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     if self.pm.is_in_memory(&ph.id).await {
@@ -553,8 +505,34 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
-                Some(rendezvous_message::Union::RegisterPk(_)) => {
-                    let res = register_pk_response::Result::NOT_SUPPORT;
+                Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    if Self::should_log_device_id(&rk.id) {
+                        log::info!(
+                            "收到TCP设备ID更新原始请求参数：id='{}'，uuid长度={}，pk长度={}，uuid是否为空={}，pk是否为空={}，来源地址：{}",
+                            rk.id,
+                            rk.uuid.len(),
+                            rk.pk.len(),
+                            rk.uuid.is_empty(),
+                            rk.pk.is_empty(),
+                            addr
+                        );
+                    }
+                    let res = if rk.uuid.is_empty() || rk.pk.is_empty() {
+                        log::warn!("收到TCP设备ID更新请求，但uuid或pk为空，来源地址：{}", addr);
+                        register_pk_response::Result::UUID_MISMATCH
+                    } else {
+                        if Self::should_log_device_id(&rk.id) {
+                            log::info!(
+                                "收到TCP设备ID更新请求，目标ID：{}，来源地址：{}",
+                                rk.id,
+                                addr
+                            );
+                        }
+                        self.handle_register_pk(rk, addr).await
+                    };
+                    if res != register_pk_response::Result::OK {
+                        log::warn!("TCP设备ID更新请求处理失败，来源地址：{}，结果：{:?}", addr, res);
+                    }
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
                         result: res.into(),
@@ -575,6 +553,9 @@ impl RendezvousServer {
         socket_addr: SocketAddr,
         socket: &mut FramedSocket,
     ) -> ResultType<()> {
+        if Self::should_log_device_id(&id) {
+            log::info!("开始更新设备在线地址，设备ID：{}，新地址：{}", id, socket_addr);
+        }
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
             let ip = socket_addr.ip();
@@ -609,6 +590,13 @@ impl RendezvousServer {
             request_pk,
             ..Default::default()
         });
+        if Self::should_log_device_id(&id) {
+            log::info!(
+                "设备在线地址更新完成，设备ID：{}，是否要求客户端重新提交公钥：{}",
+                id,
+                request_pk
+            );
+        }
         socket.send(&msg_out, socket_addr).await
     }
 
@@ -697,12 +685,18 @@ impl RendezvousServer {
             return Ok((msg_out, None));
         }
         let id = ph.id;
+        if Self::should_log_device_id(&id) {
+            log::info!("收到按设备ID发起的连接请求，目标设备ID：{}，来源地址：{}", id, addr);
+        }
         // punch hole request from A, relay to B,
         // check if in same intranet first,
         // fetch local addrs if in same intranet.
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
         if let Some(peer) = self.pm.get(&id).await {
+            if Self::should_log_device_id(&id) {
+                log::info!("已找到目标设备，设备ID：{}，继续处理连接请求", id);
+            }
             let (elapsed, peer_addr) = {
                 let r = peer.read().await;
                 (r.last_reg_time.elapsed().as_millis() as i32, r.socket_addr)
@@ -780,6 +774,9 @@ impl RendezvousServer {
             }
             Ok((msg_out, Some(peer_addr)))
         } else {
+            if Self::should_log_device_id(&id) {
+                log::warn!("未找到目标设备，设备ID：{}，来源地址：{}", id, addr);
+            }
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
@@ -816,6 +813,103 @@ impl RendezvousServer {
         stream.send(&msg_out).await?;
 
         Ok(())
+    }
+
+    #[inline]
+    async fn handle_register_pk(
+        &mut self,
+        rk: RegisterPk,
+        addr: SocketAddr,
+    ) -> register_pk_response::Result {
+        let id = rk.id;
+        if Self::should_log_device_id(&id) {
+            log::info!("开始处理设备ID更新，目标ID：{}，来源地址：{}", id, addr);
+        }
+        if id.is_empty() {
+            log::warn!("设备ID更新失败，原因：设备ID为空，来源地址：{}", addr);
+            return UUID_MISMATCH;
+        }
+        let ip = addr.ip().to_string();
+        if !self.check_ip_blocker(&ip, &id).await {
+            log::warn!(
+                "设备ID更新失败，原因：触发IP频率限制，设备ID：{}，来源IP：{}",
+                id,
+                ip
+            );
+            return TOO_FREQUENT;
+        }
+        let peer = self.pm.get_or(&id).await;
+        let (changed, ip_changed) = {
+            let peer = peer.read().await;
+            if peer.uuid.is_empty() {
+                if Self::should_log_device_id(&id) {
+                    log::info!("设备ID：{} 当前无历史记录，将按新设备或新ID写入", id);
+                }
+                (true, false)
+            } else {
+                if peer.uuid == rk.uuid {
+                    if peer.info.ip != ip && peer.pk != rk.pk {
+                        log::warn!("设备ID更新失败，原因：同一设备ID的IP或公钥不匹配，设备ID：{}，当前IP：{}，历史IP：{}", id, ip, peer.info.ip);
+                        return UUID_MISMATCH;
+                    }
+                } else {
+                    log::warn!("设备ID更新失败，原因：uuid不匹配，设备ID：{}", id);
+                    return UUID_MISMATCH;
+                }
+                let ip_changed = peer.info.ip != ip;
+                if Self::should_log_device_id(&id) {
+                    log::info!(
+                        "设备ID历史记录校验完成，设备ID：{}，是否发生变更：{}，是否IP变更：{}",
+                        id,
+                        peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
+                        ip_changed
+                    );
+                }
+                (
+                    peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
+                    ip_changed,
+                )
+            }
+        };
+        let mut req_pk = peer.read().await.reg_pk;
+        if req_pk.1.elapsed().as_secs() > 6 {
+            req_pk.0 = 0;
+        } else if req_pk.0 > 2 {
+            log::warn!("设备ID更新失败，原因：短时间内重复提交过多，设备ID：{}", id);
+            return TOO_FREQUENT;
+        }
+        req_pk.0 += 1;
+        req_pk.1 = Instant::now();
+        peer.write().await.reg_pk = req_pk;
+        if ip_changed {
+            let mut lock = IP_CHANGES.lock().await;
+            if let Some((tm, ips)) = lock.get_mut(&id) {
+                if tm.elapsed().as_secs() > IP_CHANGE_DUR {
+                    *tm = Instant::now();
+                    ips.clear();
+                    ips.insert(ip.clone(), 1);
+                } else if let Some(v) = ips.get_mut(&ip) {
+                    *v += 1;
+                } else {
+                    ips.insert(ip.clone(), 1);
+                }
+            } else {
+                lock.insert(
+                    id.clone(),
+                    (Instant::now(), HashMap::from([(ip.clone(), 1)])),
+                );
+            }
+        }
+        if changed {
+            if Self::should_log_device_id(&id) {
+                log::info!("检测到设备ID相关信息发生变化，准备写入存储，设备ID：{}", id);
+            }
+            return self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+        }
+        if Self::should_log_device_id(&id) {
+            log::info!("设备ID无需更新，沿用现有记录，设备ID：{}", id);
+        }
+        register_pk_response::Result::OK
     }
 
     #[inline]
@@ -1205,9 +1299,15 @@ impl RendezvousServer {
         if version.is_empty() || self.inner.sk.is_none() {
             Bytes::new()
         } else {
+            if Self::should_log_device_id(&id) {
+                log::info!("开始按设备ID获取签名公钥，设备ID：{}", id);
+            }
             match self.pm.get(&id).await {
                 Some(peer) => {
                     let pk = peer.read().await.pk.clone();
+                    if Self::should_log_device_id(&id) {
+                        log::info!("已找到设备公钥并准备签名，设备ID：{}", id);
+                    }
                     sign::sign(
                         &hbb_common::message_proto::IdPk {
                             id,
@@ -1220,7 +1320,12 @@ impl RendezvousServer {
                     )
                     .into()
                 }
-                _ => Bytes::new(),
+                _ => {
+                    if Self::should_log_device_id(&id) {
+                        log::warn!("按设备ID获取签名公钥失败，未找到设备，设备ID：{}", id);
+                    }
+                    Bytes::new()
+                }
             }
         }
     }
